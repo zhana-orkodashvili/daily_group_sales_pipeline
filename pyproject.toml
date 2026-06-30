@@ -1,0 +1,26 @@
+[project]
+name = "sales-pipeline"
+requires-python = ">= 3.13"
+version = "0.1.0"
+description = "Medallion data pipeline orchestrated by Airflow"
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
+
+[tool.pixi.tasks]
+test = "pytest tests/"
+
+[tool.pixi.dependencies]
+python = "3.13.*"
+pandas = ">=2.1,<3"
+pymysql = ">=1.1"
+faker = "*"
+pytest = ">=8"
+
+[tool.pixi.pypi-dependencies]
+apache-airflow = { version = ">=3.0,<4", extras = ["postgres", "fab"] }
+requests = ">=2.32"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

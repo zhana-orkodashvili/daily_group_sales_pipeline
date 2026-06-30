@@ -1,0 +1,254 @@
+x-airflow-common:
+  &airflow-common
+  build: .
+  image: daily_sales:latest
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW__API_AUTH__JWT_SECRET}
+  volumes:
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+  depends_on: &airflow-common-depends-on
+    postgres-airflow:
+      condition: service_healthy
+    doris-init:
+      condition: service_completed_successfully
+  networks:
+    - sales-net
+
+services:
+  # ─── Airflow metadata DB ─────────────────────────────────────────────────────
+
+  postgres-airflow:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - sales-net
+
+  # ─── Doris ───────────────────────────────────────────────────────────────────
+  # Static IPs are required: the Doris init scripts validate that FE_SERVERS and
+  # CURRENT_BE_IP are IPv4 addresses, not hostnames.
+  # FE  = 172.20.0.10   BE = 172.20.0.11
+
+  doris-fe:
+    image: apache/doris:fe-4.1.2
+    hostname: doris-fe
+    environment:
+      FE_SERVERS: "fe1:172.20.0.10:9010"
+      FE_ID: "1"
+    volumes:
+      - ./conf/doris-fe.conf:/opt/apache-doris/fe/conf/fe.conf
+      - doris_fe_meta:/opt/apache-doris/fe/doris-meta
+    ports:
+      - "8030:8030"   # HTTP API
+      - "9030:9030"   # MySQL protocol
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8030/api/bootstrap"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
+    restart: on-failure
+    networks:
+      sales-net:
+        ipv4_address: 172.20.0.10
+
+  doris-be:
+    image: apache/doris:be-4.1.2
+    hostname: doris-be
+    environment:
+      FE_MASTER_IP: "172.20.0.10"
+      BE_IP: "172.20.0.11"
+      BE_PORT: "9050"
+      SKIP_CHECK_ULIMIT: "true"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - ./conf/doris-be.conf:/opt/apache-doris/be/conf/be.conf
+      - doris_be_storage:/opt/apache-doris/be/storage
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      sales-net:
+        ipv4_address: 172.20.0.11
+
+  doris-init:
+    image: mysql:8.0
+    entrypoint: ["/bin/bash", "/sql/init_doris.sh"]
+    environment:
+      SALES_DB_HOST: "172.20.0.10"
+      SALES_DB_PORT: "9030"
+      SALES_DB_NAME: sales_db
+      SALES_DB_USER: root
+      SALES_DB_PASSWORD: ""
+    volumes:
+      - ./sql:/sql
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+      doris-be:
+        condition: service_started
+    networks:
+      - sales-net
+
+  # ─── Monitoring ──────────────────────────────────────────────────────────────
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    volumes:
+      - ./conf/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=15d'
+    ports:
+      - "9090:9090"
+    restart: always
+    networks:
+      - sales-net
+
+  grafana:
+    image: grafana/grafana:11.0.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./conf/grafana/provisioning:/etc/grafana/provisioning
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: always
+    networks:
+      - sales-net
+
+  # ─── Airflow ─────────────────────────────────────────────────────────────────
+
+  airflow-init:
+    <<: *airflow-common
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username "${_AIRFLOW_WWW_USER_USERNAME:-admin}" \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com \
+          --password "${_AIRFLOW_WWW_USER_PASSWORD:-admin}" || true
+        echo "Airflow initialised."
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-admin}
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: ["airflow", "api-server"]
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: ["airflow", "scheduler"]
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    environment:
+      <<: *airflow-common-env
+      SALES_DB_HOST: "172.20.0.10"
+      SALES_DB_PORT: '9030'
+      SALES_DB_NAME: sales_db
+      SALES_DB_USER: root
+      SALES_DB_PASSWORD: ''
+      KAGGLE_USERNAME: ${KAGGLE_USERNAME}
+      KAGGLE_KEY: ${KAGGLE_KEY}
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+      - sales_data:/data
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: ["airflow", "dag-processor"]
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./logs:/opt/airflow/logs
+      - ./plugins:/opt/airflow/plugins
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+networks:
+  sales-net:
+    name: daily_sales_net
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
+volumes:
+  postgres_airflow_data:
+  doris_fe_meta:
+  doris_be_storage:
+  sales_data:
+  prometheus_data:
+  grafana_data:

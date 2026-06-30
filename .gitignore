@@ -1,0 +1,27 @@
+# Local credentials — fill in locally, never commit
+.env
+k8s/secrets.yaml
+
+# Downloaded data — never commit raw data files
+data/
+*.csv
+*.parquet
+*.zip
+
+# Airflow runtime artefacts
+logs/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Local AI/editor tooling
+.agents/
+.claude/
+
+# pixi local environment (rebuilt from pyproject.toml + pixi.lock)
+.pixi/
+
+# OS
+.DS_Store
+Thumbs.db
